@@ -1,4 +1,4 @@
-import fsSync from "node:fs";
+import fsSync, { type Dirent, type Stats } from "node:fs";
 import path from "node:path";
 import { collectConfiguredModelRefs } from "@openclaw/model-catalog-core/configured-model-refs";
 import { isCanonicalDottedDecimalIPv4, isLoopbackIpAddress } from "@openclaw/net-policy/ip";
@@ -943,7 +943,7 @@ function collectConfiguredMemoryWatchPaths(params: {
 
 function getMemoryWatchCandidateKind(
   candidatePath: string,
-  dirent: fsSync.Dirent | undefined,
+  dirent: Dirent | undefined,
 ): MemoryWatchCandidateKind {
   if (dirent) {
     if (dirent.isSymbolicLink()) {
@@ -964,7 +964,7 @@ function getMemoryWatchCandidateKind(
       return "skip";
     }
   }
-  let stat: fsSync.Stats;
+  let stat: Stats;
   try {
     stat = fsSync.lstatSync(candidatePath);
   } catch {
@@ -983,7 +983,7 @@ function countMarkdownFilesUntilThreshold(
   candidatePath: string,
   remainingFiles: number,
   budget: { remainingEntries: number },
-  dirent?: fsSync.Dirent,
+  dirent?: Dirent,
 ): number {
   if (remainingFiles <= 0 || budget.remainingEntries <= 0) {
     return 0;
@@ -1004,7 +1004,7 @@ function countMarkdownFilesUntilThreshold(
     return 0;
   }
   try {
-    let entry: fsSync.Dirent | null;
+    let entry: Dirent | null;
     while ((entry = dir.readSync()) && budget.remainingEntries > 0) {
       count += countMarkdownFilesUntilThreshold(
         path.join(candidatePath, entry.name),

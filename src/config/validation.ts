@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import path from "node:path";
 import { collectConfiguredModelRefs } from "@openclaw/model-catalog-core/configured-model-refs";
 import { isCanonicalDottedDecimalIPv4, isLoopbackIpAddress } from "@openclaw/net-policy/ip";
@@ -890,31 +891,156 @@ function isMemoryWatchEnabled(
   return override?.sync?.watch ?? defaults?.sync?.watch ?? true;
 }
 
-function hasConfiguredMemoryWatchFdPressureSurface(
-  config: OpenClawConfig,
-  defaults: MemorySearchConfig | undefined,
-  override: MemorySearchConfig | undefined,
-): boolean {
-  const hasMemorySearchConfig = Boolean(defaults || override);
-  const hasMultipleGatewayAgents = (config.agents?.list?.length ?? 0) > 1;
-  const hasQmdBackend = config.memory?.backend === "qmd";
-  const hasQmdPaths = Boolean(config.memory?.qmd?.paths?.length);
-  const hasExtraPaths = Boolean(defaults?.extraPaths?.length || override?.extraPaths?.length);
-  const hasExtraQmdCollections = Boolean(
-    defaults?.qmd?.extraCollections?.length || override?.qmd?.extraCollections?.length,
-  );
-  const hasSessionMemory = Boolean(
-    defaults?.experimental?.sessionMemory || override?.experimental?.sessionMemory,
-  );
-  return (
-    hasMemorySearchConfig ||
-    hasMultipleGatewayAgents ||
-    hasQmdBackend ||
-    hasQmdPaths ||
-    hasExtraPaths ||
-    hasExtraQmdCollections ||
-    hasSessionMemory
-  );
+// #86613 reproduced FD storms above 7k files; warn once memory roots are clearly large.
+const MEMORY_WATCH_FD_WARNING_FILE_THRESHOLD = 2_000;
+const MEMORY_WATCH_FD_WARNING_SCAN_ENTRY_LIMIT = 20_000;
+
+type MemoryWatchCandidateKind = "file" | "directory" | "skip";
+
+function resolveMemoryWatchCandidatePath(rawPath: string, workspaceDir: string): string {
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(workspaceDir, rawPath);
+}
+
+function addMemoryWatchCandidatePath(
+  paths: Set<string>,
+  rawPath: string | undefined,
+  workspaceDir: string,
+): void {
+  const trimmed = rawPath?.trim();
+  if (!trimmed) {
+    return;
+  }
+  paths.add(resolveMemoryWatchCandidatePath(trimmed, workspaceDir));
+}
+
+function collectConfiguredMemoryWatchPaths(params: {
+  config: OpenClawConfig;
+  defaults: MemorySearchConfig | undefined;
+  override: MemorySearchConfig | undefined;
+  agentId: string;
+}): string[] {
+  const workspaceDir = resolveAgentWorkspaceDir(params.config, params.agentId);
+  const paths = new Set<string>([
+    path.join(workspaceDir, "MEMORY.md"),
+    path.join(workspaceDir, "memory"),
+  ]);
+  for (const rawPath of [
+    ...(params.config.memory?.qmd?.paths ?? []).map((entry) => entry.path),
+    ...(params.defaults?.extraPaths ?? []),
+    ...(params.override?.extraPaths ?? []),
+    ...(params.defaults?.qmd?.extraCollections ?? []).map((entry) => entry.path),
+    ...(params.override?.qmd?.extraCollections ?? []).map((entry) => entry.path),
+  ]) {
+    addMemoryWatchCandidatePath(paths, rawPath, workspaceDir);
+  }
+  const sessionExportDir =
+    params.config.memory?.qmd?.sessions?.enabled === true
+      ? params.config.memory.qmd.sessions.exportDir
+      : undefined;
+  addMemoryWatchCandidatePath(paths, sessionExportDir, workspaceDir);
+  return [...paths];
+}
+
+function getMemoryWatchCandidateKind(
+  candidatePath: string,
+  dirent: fsSync.Dirent | undefined,
+): MemoryWatchCandidateKind {
+  if (dirent) {
+    if (dirent.isSymbolicLink()) {
+      return "skip";
+    }
+    if (dirent.isFile()) {
+      return "file";
+    }
+    if (dirent.isDirectory()) {
+      return "directory";
+    }
+    if (
+      dirent.isBlockDevice() ||
+      dirent.isCharacterDevice() ||
+      dirent.isFIFO() ||
+      dirent.isSocket()
+    ) {
+      return "skip";
+    }
+  }
+  let stat: fsSync.Stats;
+  try {
+    stat = fsSync.lstatSync(candidatePath);
+  } catch {
+    return "skip";
+  }
+  if (stat.isSymbolicLink()) {
+    return "skip";
+  }
+  if (stat.isFile()) {
+    return "file";
+  }
+  return stat.isDirectory() ? "directory" : "skip";
+}
+
+function countMarkdownFilesUntilThreshold(
+  candidatePath: string,
+  remainingFiles: number,
+  budget: { remainingEntries: number },
+  dirent?: fsSync.Dirent,
+): number {
+  if (remainingFiles <= 0 || budget.remainingEntries <= 0) {
+    return 0;
+  }
+  budget.remainingEntries -= 1;
+  const kind = getMemoryWatchCandidateKind(candidatePath, dirent);
+  if (kind === "file") {
+    return candidatePath.toLowerCase().endsWith(".md") ? 1 : 0;
+  }
+  if (kind !== "directory") {
+    return 0;
+  }
+  let count = 0;
+  let dir: fsSync.Dir;
+  try {
+    dir = fsSync.opendirSync(candidatePath);
+  } catch {
+    return 0;
+  }
+  try {
+    let entry: fsSync.Dirent | null;
+    while ((entry = dir.readSync()) && budget.remainingEntries > 0) {
+      count += countMarkdownFilesUntilThreshold(
+        path.join(candidatePath, entry.name),
+        remainingFiles - count,
+        budget,
+        entry,
+      );
+      if (count >= remainingFiles) {
+        break;
+      }
+    }
+  } finally {
+    dir.closeSync();
+  }
+  return count;
+}
+
+function hasManyMemoryWatchFiles(params: {
+  config: OpenClawConfig;
+  defaults: MemorySearchConfig | undefined;
+  override: MemorySearchConfig | undefined;
+  agentId: string;
+}): boolean {
+  let count = 0;
+  const budget = { remainingEntries: MEMORY_WATCH_FD_WARNING_SCAN_ENTRY_LIMIT };
+  for (const candidatePath of collectConfiguredMemoryWatchPaths(params)) {
+    count += countMarkdownFilesUntilThreshold(
+      candidatePath,
+      MEMORY_WATCH_FD_WARNING_FILE_THRESHOLD - count + 1,
+      budget,
+    );
+    if (count > MEMORY_WATCH_FD_WARNING_FILE_THRESHOLD) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function memoryWatchFdPressureWarningMessage(): string {
@@ -930,7 +1056,12 @@ function collectGatewayMemoryWatchWarnings(config: OpenClawConfig): ConfigValida
   if (
     isMemorySearchEnabled(defaults, undefined) &&
     isMemoryWatchEnabled(defaults, undefined) &&
-    hasConfiguredMemoryWatchFdPressureSurface(config, defaults, undefined)
+    hasManyMemoryWatchFiles({
+      config,
+      defaults,
+      override: undefined,
+      agentId: resolveDefaultAgentId(config),
+    })
   ) {
     warnings.push({
       path: "agents.defaults.memorySearch.sync.watch",
@@ -943,7 +1074,12 @@ function collectGatewayMemoryWatchWarnings(config: OpenClawConfig): ConfigValida
       override &&
       isMemorySearchEnabled(defaults, override) &&
       isMemoryWatchEnabled(defaults, override) &&
-      hasConfiguredMemoryWatchFdPressureSurface(config, defaults, override)
+      hasManyMemoryWatchFiles({
+        config,
+        defaults,
+        override,
+        agentId: agent.id,
+      })
     ) {
       warnings.push({
         path: `agents.list.${index}.memorySearch.sync.watch`,

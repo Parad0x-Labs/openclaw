@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { validateConfigObjectRaw, validateConfigObjectWithPlugins } from "./validation.js";
 
@@ -42,104 +45,180 @@ vi.mock("../secrets/unsupported-surface-policy.js", async () => {
 });
 
 describe("gateway memory watch config warnings", () => {
-  it("warns when gateway memory watching stays enabled on configured memory surfaces", () => {
-    const result = validateConfigObjectWithPlugins(
-      {
-        gateway: { mode: "local" },
-        agents: {
-          defaults: {
-            memorySearch: {
-              extraPaths: ["/srv/shared-notes"],
+  function withMemoryFiles<T>(
+    count: number,
+    run: (workspaceDir: string, memoryDir: string) => T,
+  ): T {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-memory-watch-warning-"));
+    const dir = path.join(root, "memory");
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      for (let i = 0; i < count; i += 1) {
+        fs.writeFileSync(path.join(dir, `${i}.md`), "");
+      }
+      return run(root, dir);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("warns when gateway memory watching stays enabled for a large memory tree", () => {
+    withMemoryFiles(2_001, (workspaceDir, memoryDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "local" },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+              memorySearch: {
+                extraPaths: [memoryDir],
+              },
             },
           },
         },
-      },
-      { pluginValidation: "skip" },
-    );
+        { pluginValidation: "skip" },
+      );
 
-    expect(result.ok).toBe(true);
-    expect(result.warnings).toContainEqual(
-      expect.objectContaining({
-        path: "agents.defaults.memorySearch.sync.watch",
-        message: expect.stringContaining("too many files open"),
-      }),
-    );
+      expect(result.ok).toBe(true);
+      expect(result.warnings).toContainEqual(
+        expect.objectContaining({
+          path: "agents.defaults.memorySearch.sync.watch",
+          message: expect.stringContaining("too many files open"),
+        }),
+      );
+    });
+  });
+
+  it("does not warn at the memory file threshold", () => {
+    withMemoryFiles(2_000, (workspaceDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "local" },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+            },
+          },
+        },
+        { pluginValidation: "skip" },
+      );
+
+      expect(result.ok).toBe(true);
+      expect(result.warnings).not.toContainEqual(
+        expect.objectContaining({
+          path: "agents.defaults.memorySearch.sync.watch",
+        }),
+      );
+    });
+  });
+
+  it("does not warn for default QMD memory watching without many files", () => {
+    withMemoryFiles(0, (workspaceDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "local" },
+          memory: { backend: "qmd" },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+            },
+          },
+        },
+        { pluginValidation: "skip" },
+      );
+
+      expect(result.ok).toBe(true);
+      expect(result.warnings).not.toContainEqual(
+        expect.objectContaining({
+          path: "agents.defaults.memorySearch.sync.watch",
+        }),
+      );
+    });
   });
 
   it("does not warn when gateway memory watching is disabled explicitly", () => {
-    const result = validateConfigObjectWithPlugins(
-      {
-        gateway: { mode: "local" },
-        agents: {
-          defaults: {
-            memorySearch: {
-              extraPaths: ["/srv/shared-notes"],
-              sync: { watch: false },
+    withMemoryFiles(2_001, (workspaceDir, memoryDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "local" },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+              memorySearch: {
+                extraPaths: [memoryDir],
+                sync: { watch: false },
+              },
             },
           },
         },
-      },
-      { pluginValidation: "skip" },
-    );
+        { pluginValidation: "skip" },
+      );
 
-    expect(result.ok).toBe(true);
-    expect(result.warnings).not.toContainEqual(
-      expect.objectContaining({
-        path: "agents.defaults.memorySearch.sync.watch",
-      }),
-    );
+      expect(result.ok).toBe(true);
+      expect(result.warnings).not.toContainEqual(
+        expect.objectContaining({
+          path: "agents.defaults.memorySearch.sync.watch",
+        }),
+      );
+    });
   });
 
   it("does not warn for remote client configs", () => {
-    const result = validateConfigObjectWithPlugins(
-      {
-        gateway: { mode: "remote", remote: { url: "wss://gateway.example/ws" } },
-        agents: {
-          defaults: {
-            memorySearch: {
-              extraPaths: ["/srv/shared-notes"],
-              sync: { watch: true },
+    withMemoryFiles(2_001, (workspaceDir, memoryDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "remote", remote: { url: "wss://gateway.example/ws" } },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+              memorySearch: {
+                extraPaths: [memoryDir],
+                sync: { watch: true },
+              },
             },
           },
         },
-      },
-      { pluginValidation: "skip" },
-    );
+        { pluginValidation: "skip" },
+      );
 
-    expect(result.ok).toBe(true);
-    expect(result.warnings).not.toContainEqual(
-      expect.objectContaining({
-        path: "agents.defaults.memorySearch.sync.watch",
-      }),
-    );
+      expect(result.ok).toBe(true);
+      expect(result.warnings).not.toContainEqual(
+        expect.objectContaining({
+          path: "agents.defaults.memorySearch.sync.watch",
+        }),
+      );
+    });
   });
 
-  it("warns for explicit per-agent watcher overrides in multi-agent gateways", () => {
-    const result = validateConfigObjectWithPlugins(
-      {
-        gateway: { mode: "local" },
-        agents: {
-          defaults: {
-            memorySearch: {
-              sync: { watch: false },
+  it("warns for explicit per-agent watcher overrides with many files", () => {
+    withMemoryFiles(2_001, (workspaceDir, memoryDir) => {
+      const result = validateConfigObjectWithPlugins(
+        {
+          gateway: { mode: "local" },
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+              memorySearch: {
+                sync: { watch: false },
+              },
             },
+            list: [
+              { id: "main", memorySearch: { sync: { watch: false } } },
+              { id: "ops", memorySearch: { extraPaths: [memoryDir], sync: { watch: true } } },
+            ],
           },
-          list: [
-            { id: "main", memorySearch: { sync: { watch: false } } },
-            { id: "ops", memorySearch: { sync: { watch: true } } },
-          ],
         },
-      },
-      { pluginValidation: "skip" },
-    );
+        { pluginValidation: "skip" },
+      );
 
-    expect(result.ok).toBe(true);
-    expect(result.warnings).toContainEqual(
-      expect.objectContaining({
-        path: "agents.list.1.memorySearch.sync.watch",
-        message: expect.stringContaining("many agents"),
-      }),
-    );
+      expect(result.ok).toBe(true);
+      expect(result.warnings).toContainEqual(
+        expect.objectContaining({
+          path: "agents.list.1.memorySearch.sync.watch",
+          message: expect.stringContaining("too many files open"),
+        }),
+      );
+    });
   });
 });
 
